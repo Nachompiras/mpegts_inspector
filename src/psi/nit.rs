@@ -5,6 +5,7 @@ use crate::psi::section::SectionReader;
 #[derive(Clone)]
 pub struct NitSection {
     pub version: u8,
+    pub current_next: bool,
     pub network_id: u16,
     pub transports: Vec<Transport>,
 }
@@ -57,6 +58,7 @@ pub fn parse_nit(payload: &[u8]) -> anyhow::Result<(u8, NitSection)> {
         sec.table_id,
         NitSection {
             version: sec.version,
+            current_next: sec.current_next,
             network_id,
             transports,
         },

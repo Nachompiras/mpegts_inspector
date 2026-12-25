@@ -18,15 +18,25 @@ impl StatsManager {
 
     /// Add a new elementary stream to track
     pub fn add_stream(&mut self, pid: u16, stream_type: u8) {
+        let now = Instant::now();
         self.es_stats.insert(
             pid,
             EsStats {
                 stream_type,
                 codec: None,
                 bytes: 0,
-                start: Instant::now(),
+                start: now,
+                last_seen: now,
                 last_pts: None,
                 pts_samples: Vec::new(),
+                video_es_buf: Vec::new(),
+                video_pes_sps_parsed: false,
+                pes_hdr_buf: Vec::new(),
+                pes_hdr_complete: false,
+                last_payload_cc: None,
+                last_payload_hash: None,
+                dup_used: false,
+                latm_skip_bytes: 0,
             },
         );
     }
@@ -35,6 +45,7 @@ impl StatsManager {
     pub fn update_bytes(&mut self, pid: u16, bytes: usize) {
         if let Some(stats) = self.es_stats.get_mut(&pid) {
             stats.bytes += bytes;
+            stats.last_seen = Instant::now();
         }
     }
 
@@ -42,6 +53,18 @@ impl StatsManager {
     pub fn set_codec(&mut self, pid: u16, codec: CodecInfo) {
         if let Some(stats) = self.es_stats.get_mut(&pid) {
             stats.codec = Some(codec);
+        }
+    }
+
+    /// Clear cached codec classification (e.g., when PMT descriptors change on a `0x06` PID, R19-P2-10).
+    /// Preserves transport CC & duplicate-detection history so an intervening PMT descriptor update
+    /// never disrupts an active split PES assembly across a legal TS duplicate (R24-P2-02).
+    pub fn clear_codec(&mut self, pid: u16) {
+        if let Some(stats) = self.es_stats.get_mut(&pid) {
+            stats.codec = None;
+            stats.video_es_buf.clear();
+            stats.video_pes_sps_parsed = false;
+            stats.latm_skip_bytes = 0;
         }
     }
 
@@ -67,9 +90,15 @@ impl StatsManager {
         self.es_stats.contains_key(&pid)
     }
 
-    /// Remove old/inactive streams (older than timeout)
+    /// Remove old/inactive streams (no packet activity within timeout)
     pub fn cleanup_old_streams(&mut self, timeout: Duration) {
-        self.es_stats.retain(|_, stats| stats.start.elapsed() < timeout);
+        self.es_stats.retain(|_, stats| stats.last_seen.elapsed() < timeout);
+    }
+
+    /// Retain only active PIDs whose declared stream_type still matches the current PMTs
+    pub fn retain_matching(&mut self, active: &HashMap<u16, u8>) {
+        self.es_stats
+            .retain(|pid, stats| active.get(pid) == Some(&stats.stream_type));
     }
 
     /// Calculate bitrate for a stream in kbps

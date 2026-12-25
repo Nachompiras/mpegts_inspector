@@ -2,23 +2,40 @@
 
 use bitstream_io::{BitRead, BitReader, BigEndian};
 
-/// Unsigned Exp-Golomb decoder
+/// Bounded unsigned Exp-Golomb decoder (at most 31 leading zero bits to prevent u32 shift overflow, R14-P1-04)
 pub fn ue<R: std::io::Read>(br: &mut BitReader<R, BigEndian>) -> Option<u32> {
-    let mut zeros = 0;
+    let mut zeros = 0u32;
     while br.read::<1, u8>().ok()? == 0 {
         zeros += 1;
+        if zeros > 31 {
+            return None;
+        }
     }
-    let mut val = 1u32;
-    for _ in 0..zeros {
-        val = (val << 1) | br.read::<1, u8>().ok()? as u32;
+    if zeros == 31 {
+        let suffix = br.read_var::<u32>(31).ok()?;
+        // 2^31 - 1 + suffix; reject overflow above u32::MAX
+        return (1u32 << 31).checked_add(suffix)?.checked_sub(1);
     }
-    Some(val - 1)
+    let suffix = if zeros > 0 {
+        br.read_var::<u32>(zeros).ok()?
+    } else {
+        0
+    };
+    Some(((1u32 << zeros) | suffix) - 1)
 }
 
 /// Signed Exp-Golomb decoder
 pub fn se<R: std::io::Read>(br: &mut BitReader<R, BigEndian>) -> Option<i32> {
-    let k = ue(br)? as i32;
-    Some(if k & 1 == 0 { -(k as i32 + 1) / 2 } else { (k + 1) / 2 })
+    let k = ue(br)?;
+    if k == 0 {
+        return Some(0);
+    }
+    let mag = k.div_ceil(2);
+    if k & 1 == 1 {
+        i32::try_from(mag).ok()
+    } else {
+        i32::try_from(mag).ok().and_then(|v| v.checked_neg())
+    }
 }
 
 /// Remove emulation prevention bytes (0x000003)

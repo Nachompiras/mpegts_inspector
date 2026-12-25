@@ -32,10 +32,11 @@ pub const NULL_RATE_THRESHOLD: f64 = 0.2; // 20% null packet rate threshold
 pub const SYNC_LOSS_THRESHOLD: u64 = 5;   // Consecutive sync losses before error
 pub const STREAM_TIMEOUT_SECONDS: u64 = 30; // Stream inactivity timeout
 
-/// System PIDs that are always allowed
+/// System PIDs that are always allowed (ISO/IEC 13818-1 + DVB)
 pub const SYSTEM_PIDS: &[u16] = &[
     0x0000, // PAT
     0x0001, // CAT
+    0x0002, // TSDT (R22-P2-15)
     0x0010, // NIT
     0x0011, // SDT/BAT/EIT
     0x0012, // EIT

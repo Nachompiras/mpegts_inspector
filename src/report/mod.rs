@@ -56,42 +56,55 @@ impl Reporter {
         tr101: Tr101Metrics,
         analysis_mode: Option<crate::types::AnalysisMode>,
     ) -> InspectorReport {
-        let mut programs = Vec::new();
+        Self::create_report_at(processor, tr101, analysis_mode, std::time::Instant::now())
+    }
 
-        for (prog_num, pat) in &processor.pat_map {
-            if let Some(pmt_pid) = pat.programs
+    /// Deterministic report builder accepting an explicit monotonic timestamp.
+    pub fn create_report_at(
+        processor: &crate::processor::PacketProcessor,
+        tr101: Tr101Metrics,
+        analysis_mode: Option<crate::types::AnalysisMode>,
+        now: std::time::Instant,
+    ) -> InspectorReport {
+        let (fresh_programs, psi_complete) = processor.psi_topology_at(now);
+        let mut programs = Vec::with_capacity(fresh_programs.len());
+
+        for (prog_num, _pmt_pid, pmt) in fresh_programs {
+            let streams = pmt
+                .streams
                 .iter()
-                .find(|p| p.program_number == *prog_num)
-                .map(|p| p.pmt_pid)
-            {
-                if let Some(pmt) = processor.pmt_map.get(&pmt_pid) {
-                    let mut streams = Vec::new();
-                    for s in &pmt.streams {
-                        if let Some(stats) = processor.stats_manager.get(s.elementary_pid) {
-                            if let Some(bitrate_kbps) = processor.stats_manager.calculate_bitrate(s.elementary_pid) {
-                                streams.push(StreamInfo {
-                                    pid: s.elementary_pid,
-                                    stream_type: s.stream_type,
-                                    codec: stats.codec.clone(),
-                                    bitrate_kbps,
-                                });
-                            }
-                        }
+                .map(|s| {
+                    let (codec, bitrate_kbps) = match processor.stats_manager.get(s.elementary_pid) {
+                        Some(stats) => (
+                            stats.codec.clone(),
+                            processor
+                                .stats_manager
+                                .calculate_bitrate(s.elementary_pid)
+                                .unwrap_or(0.0),
+                        ),
+                        None => (None, 0.0),
+                    };
+                    StreamInfo {
+                        pid: s.elementary_pid,
+                        stream_type: s.stream_type,
+                        codec,
+                        bitrate_kbps,
                     }
-                    // Get PCR PID and PMT version for this program
-                    let pcr_pid = processor.get_pcr_pid(*prog_num);
-                    let pmt_version = processor.get_pmt_version(pmt_pid);
-                    let service_name = processor.si_cache.get_service_name(*prog_num).map(String::from);
+                })
+                .collect();
 
-                    programs.push(ProgramInfo {
-                        program_number: *prog_num,
-                        service_name,
-                        streams,
-                        pcr_pid,
-                        pmt_version,
-                    });
-                }
-            }
+            let service_name = processor
+                .si_cache
+                .get_service_name(prog_num)
+                .map(String::from);
+
+            programs.push(ProgramInfo {
+                program_number: prog_num,
+                service_name,
+                streams,
+                pcr_pid: Some(pmt.pcr_pid),
+                pmt_version: Some(pmt.version),
+            });
         }
 
         // Filter TR-101 metrics based on analysis mode
@@ -105,6 +118,10 @@ impl Reporter {
             timestamp: chrono::Utc::now().to_rfc3339(),
             programs,
             tr101_metrics: filtered_tr101,
+            packets_analyzed: processor.packets_analyzed,
+            invalid_packets: processor.invalid_packets,
+            last_valid_ts_timestamp: processor.last_valid_ts_timestamp(),
+            psi_complete,
         }
     }
 
@@ -114,77 +131,68 @@ impl Reporter {
         tr101: Tr101Metrics,
         analysis_mode: Option<crate::types::AnalysisMode>,
     ) -> String {
-        let mut programs_out = Vec::new();
+        let (fresh_programs, _psi_complete) = processor.psi_topology_at(std::time::Instant::now());
+        let mut programs_out = Vec::with_capacity(fresh_programs.len());
 
-        for (prog_num, pat) in &processor.pat_map {
-            if let Some(pmt_pid) = pat.programs
-                .iter()
-                .find(|p| p.program_number == *prog_num)
-                .map(|p| p.pmt_pid)
-            {
-                if let Some(pmt) = processor.pmt_map.get(&pmt_pid) {
-                    let mut es_vec = Vec::new();
-                    for s in &pmt.streams {
-                        if let Some(stats) = processor.stats_manager.get(s.elementary_pid) {
-                            if let Some(bitrate_kbps) = processor.stats_manager.calculate_bitrate(s.elementary_pid) {
-                                match &stats.codec {
-                                    Some(CodecInfo::Video(v)) => es_vec.push(EsJson {
-                                        pid: s.elementary_pid,
-                                        stream_type: s.stream_type,
-                                        codec: &v.codec,
-                                        bitrate_kbps,
-                                        width: Some(v.width),
-                                        height: Some(v.height),
-                                        fps: if v.fps > 0.0 { Some(v.fps) } else { None },
-                                        chroma: Some(&v.chroma),
-                                        channels: None,
-                                        sample_rate: None,
-                                    }),
-                                    Some(CodecInfo::Audio(a)) => es_vec.push(EsJson {
-                                        pid: s.elementary_pid,
-                                        stream_type: s.stream_type,
-                                        codec: &a.codec,
-                                        bitrate_kbps,
-                                        width: None,
-                                        height: None,
-                                        fps: None,
-                                        chroma: None,
-                                        channels: a.channels,
-                                        sample_rate: a.sample_rate,
-                                    }),
-                                    Some(CodecInfo::Subtitle(sub)) => es_vec.push(EsJson {
-                                        pid: s.elementary_pid,
-                                        stream_type: s.stream_type,
-                                        codec: &sub.codec,
-                                        bitrate_kbps,
-                                        width: None,
-                                        height: None,
-                                        fps: None,
-                                        chroma: None,
-                                        channels: None,
-                                        sample_rate: None,
-                                    }),
-                                    None => {
-                                        // Skip streams without codec info
-                                    }
-                                }
-                            }
+        for (prog_num, _pmt_pid, pmt) in fresh_programs {
+            let mut es_vec = Vec::new();
+            for s in &pmt.streams {
+                if let Some(stats) = processor.stats_manager.get(s.elementary_pid)
+                    && let Some(bitrate_kbps) =
+                        processor.stats_manager.calculate_bitrate(s.elementary_pid)
+                {
+                    match &stats.codec {
+                        Some(CodecInfo::Video(v)) => es_vec.push(EsJson {
+                            pid: s.elementary_pid,
+                            stream_type: s.stream_type,
+                            codec: &v.codec,
+                            bitrate_kbps,
+                            width: Some(v.width),
+                            height: Some(v.height),
+                            fps: if v.fps > 0.0 { Some(v.fps) } else { None },
+                            chroma: Some(&v.chroma),
+                            channels: None,
+                            sample_rate: None,
+                        }),
+                        Some(CodecInfo::Audio(a)) => es_vec.push(EsJson {
+                            pid: s.elementary_pid,
+                            stream_type: s.stream_type,
+                            codec: &a.codec,
+                            bitrate_kbps,
+                            width: None,
+                            height: None,
+                            fps: None,
+                            chroma: None,
+                            channels: a.channels,
+                            sample_rate: a.sample_rate,
+                        }),
+                        Some(CodecInfo::Subtitle(sub)) => es_vec.push(EsJson {
+                            pid: s.elementary_pid,
+                            stream_type: s.stream_type,
+                            codec: &sub.codec,
+                            bitrate_kbps,
+                            width: None,
+                            height: None,
+                            fps: None,
+                            chroma: None,
+                            channels: None,
+                            sample_rate: None,
+                        }),
+                        None => {
+                            // Skip streams without codec info in CLI output
                         }
                     }
-                    // Get PCR PID and PMT version for this program
-                    let pcr_pid = processor.get_pcr_pid(*prog_num);
-                    let pmt_version = processor.get_pmt_version(pmt_pid);
-                    let service_name = processor.si_cache.get_service_name(*prog_num);
-
-                    programs_out.push(ProgramJson {
-                        program: *prog_num,
-                        service_name,
-                        streams: es_vec,
-                        pcr_pid,
-                        pmt_version,
-                    });
                 }
             }
+            let service_name = processor.si_cache.get_service_name(prog_num);
+
+            programs_out.push(ProgramJson {
+                program: prog_num,
+                service_name,
+                streams: es_vec,
+                pcr_pid: Some(pmt.pcr_pid),
+                pmt_version: Some(pmt.version),
+            });
         }
 
         // Filter TR-101 metrics based on analysis mode
@@ -199,6 +207,7 @@ impl Reporter {
             programs: programs_out,
             tr101: &filtered_tr101,
         };
-        serde_json::to_string_pretty(&rep).unwrap_or_else(|_| "{\"error\": \"JSON serialization failed\"}".to_string())
-    }            
+        serde_json::to_string_pretty(&rep)
+            .unwrap_or_else(|_| "{\"error\": \"JSON serialization failed\"}".to_string())
+    }
 }

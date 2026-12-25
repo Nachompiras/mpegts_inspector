@@ -1,8 +1,12 @@
 // psi/sdt.rs
 use super::section::SectionReader;
 pub struct SdtSection {
-    pub version:  u8,
-    pub services: Vec<Service>
+    pub version: u8,
+    pub transport_stream_id: u16,
+    pub current_next: bool,
+    pub section_number: u8,
+    pub last_section_number: u8,
+    pub services: Vec<Service>,
 }
 pub struct Service {
     pub service_id: u16,
@@ -14,6 +18,9 @@ pub fn parse_sdt(payload: &[u8]) -> anyhow::Result<(u8, SdtSection)> {
     let sec = SectionReader::new(payload)?;
     if sec.table_id != 0x42 && sec.table_id != 0x46 {
         anyhow::bail!("not SDT");
+    }
+    if sec.section_number > sec.last_section {
+        anyhow::bail!("SDT section_number exceeds last_section_number");
     }
 
     let b = sec.body;
@@ -48,6 +55,10 @@ pub fn parse_sdt(payload: &[u8]) -> anyhow::Result<(u8, SdtSection)> {
         sec.table_id,
         SdtSection {
             version: sec.version,
+            transport_stream_id: sec.program_number,
+            current_next: sec.current_next,
+            section_number: sec.section_number,
+            last_section_number: sec.last_section,
             services,
         },
     ))
@@ -85,24 +96,25 @@ fn parse_service_name(descriptors: &[u8]) -> Option<String> {
     None
 }
 
-/// Decode DVB text: handle the character table prefix byte.
-/// If the first byte is < 0x20, it's a character table selector; skip it
-/// and decode as Latin-1. Otherwise treat the whole thing as Latin-1/UTF-8.
+/// Decode DVB text per ETSI EN 300 468 Annex A (handling 1-byte, 2-byte `0x1F`,
+/// and 3-byte `0x10 xx yy` character-table selectors, R22-P2-19).
 fn decode_dvb_text(raw: &[u8]) -> String {
     if raw.is_empty() {
         return String::new();
     }
 
-    let (bytes, _is_utf8) = if raw[0] < 0x20 {
+    let (bytes, is_utf8) = if raw[0] < 0x20 {
         match raw[0] {
-            0x15 => (&raw[1..], true),  // UTF-8 encoding
-            _ => (&raw[1..], false),     // Other character tables, treat as Latin-1
+            0x15 => (&raw[1..], true),
+            0x10 if raw.len() >= 3 => (&raw[3..], false),
+            0x1F if raw.len() >= 2 => (&raw[2..], false),
+            _ => (&raw[1..], false),
         }
     } else {
         (raw, false)
     };
 
-    if _is_utf8 {
+    if is_utf8 {
         String::from_utf8_lossy(bytes).into_owned()
     } else {
         // Latin-1 (ISO 8859-1) decoding

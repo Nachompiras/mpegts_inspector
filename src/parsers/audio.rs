@@ -4,7 +4,10 @@ use crate::types::AudioInfo;
 
 /// Parse first ADTS header in the payload
 pub fn parse_aac_adts(data: &[u8]) -> Option<AudioInfo> {
-    for i in 0..data.len().saturating_sub(7) {
+    if data.len() < 7 {
+        return None;
+    }
+    for i in 0..=(data.len() - 7) {
         if data[i] == 0xFF && (data[i + 1] & 0xF6) == 0xF0 {
             // ADTS header layout:
             //   byte 0-1: syncword(12) + ID(1) + layer(2) + protection(1)
@@ -26,7 +29,13 @@ pub fn parse_aac_adts(data: &[u8]) -> Option<AudioInfo> {
                 9 => 12000,
                 10 => 11025,
                 11 => 8000,
-                _ => 0,
+                12 => 7350,
+                _ => continue,
+            };
+            // ISO/IEC 14496-3 Table 1.19: channel_configuration 7 encodes 7.1 (8 channels) (R20-P2-19)
+            let channels = match channel_cfg {
+                7 => 8,
+                c => c,
             };
             // ADTS profile field is audioObjectType - 1
             let profile = match profile_index {
@@ -40,7 +49,7 @@ pub fn parse_aac_adts(data: &[u8]) -> Option<AudioInfo> {
                 codec: "AAC".to_string(),
                 profile: Some(profile.to_string()),
                 sample_rate: Some(sample_rate),
-                channels: Some(channel_cfg),
+                channels: Some(channels),
             });
         }
     }
@@ -49,8 +58,11 @@ pub fn parse_aac_adts(data: &[u8]) -> Option<AudioInfo> {
 
 /// Parse MPEG Audio (MP1/MP2/MP3) frame header
 pub fn parse_mp2(data: &[u8]) -> Option<AudioInfo> {
-    // MPEG Audio frame starts with 0xFFF (12 bits sync word)
-    for i in 0..data.len().saturating_sub(4) {
+    // MPEG Audio frame starts with 0xFFF (12 bits sync word, R22-P2-17 exact 4-byte boundary)
+    if data.len() < 4 {
+        return None;
+    }
+    for i in 0..=(data.len() - 4) {
         if data[i] == 0xFF && (data[i + 1] & 0xE0) == 0xE0 {
             let header = &data[i..i + 4];
             if header.len() < 4 { continue; }
@@ -58,12 +70,21 @@ pub fn parse_mp2(data: &[u8]) -> Option<AudioInfo> {
             // Parse MPEG Audio header
             let version = (header[1] >> 3) & 0x03;
             let layer = (header[1] >> 1) & 0x03;
-            let _bitrate_index = (header[2] >> 4) & 0x0F;
+            let bitrate_index = (header[2] >> 4) & 0x0F;
             let sample_rate_index = (header[2] >> 2) & 0x03;
             let channel_mode = (header[3] >> 6) & 0x03;
 
-            // We're specifically looking for Layer II (MP2)
-            if layer != 0x02 { continue; }  // Layer II = 0x02
+            // We're specifically looking for Layer II (MP2); reject forbidden bitrate index 0xF,
+            // reserved emphasis 0x02, and forbidden MPEG-1 Layer II bitrate/mode pairs (R24-P2-04).
+            if layer != 0x02 || bitrate_index == 0x0F || (header[3] & 0x03) == 0x02 {
+                continue;
+            }
+            if version == 0x03
+                && ((channel_mode == 0x03 && bitrate_index >= 11)
+                    || (channel_mode != 0x03 && matches!(bitrate_index, 1 | 2 | 3 | 5)))
+            {
+                continue;
+            }
 
             let sample_rate = match (version, sample_rate_index) {
                 (0x03, 0x00) => 44100,  // MPEG-1, 44.1kHz
@@ -107,8 +128,11 @@ pub fn parse_mp2(data: &[u8]) -> Option<AudioInfo> {
 
 /// Parse AC-3 sync frame header
 pub fn parse_ac3(data: &[u8]) -> Option<AudioInfo> {
-    // AC-3 sync frame starts with 0x0B77
-    for i in 0..data.len().saturating_sub(8) {
+    // AC-3 sync frame starts with 0x0B77 (R22-P2-17 exact 8-byte boundary)
+    if data.len() < 8 {
+        return None;
+    }
+    for i in 0..=(data.len() - 8) {
         if data[i] == 0x0B && data[i + 1] == 0x77 {
             // AC-3 frame layout (ATSC A/52):
             //   byte 0-1: syncword (0x0B77)
@@ -121,13 +145,17 @@ pub fn parse_ac3(data: &[u8]) -> Option<AudioInfo> {
             }
 
             let fscod = (data[i + 4] >> 6) & 0x03;
+            let frmsizecod = data[i + 4] & 0x3F;
             let acmod = (data[i + 6] >> 5) & 0x07;
 
+            if frmsizecod > 37 {
+                continue;
+            }
             let sample_rate = match fscod {
                 0x00 => 48000,
                 0x01 => 44100,
                 0x02 => 32000,
-                _ => 0,
+                _ => continue,
             };
 
             let channels = match acmod {
@@ -151,8 +179,9 @@ pub fn parse_ac3(data: &[u8]) -> Option<AudioInfo> {
             let mut bit_pos = 5u8; // start after acmod (3 bits used from MSB of byte 6)
             let has_center = (acmod & 0x01) != 0 && acmod != 0x01;
             let has_surround = (acmod & 0x04) != 0;
-            if has_center { bit_pos -= 2; }   // cmixlev: 2 bits
-            if has_surround { bit_pos -= 2; } // surmixlev: 2 bits
+            if has_center { bit_pos -= 2; }    // cmixlev: 2 bits
+            if has_surround { bit_pos -= 2; }  // surmixlev: 2 bits
+            if acmod == 0x02 { bit_pos -= 2; } // dsurmod: 2 bits (ATSC A/52 §5.4.2.3, R20-P2-18)
             // lfeon is at bit_pos, but may overflow into byte 7
             let lfe = if bit_pos > 0 {
                 (data[i + 6] >> (bit_pos - 1)) & 0x01 == 1
@@ -172,48 +201,119 @@ pub fn parse_ac3(data: &[u8]) -> Option<AudioInfo> {
     None
 }
 
+/// Buffer advancement directive returned by [`parse_aac_latm_with_skip`] so multi-packet
+/// `useSameStreamMux=1` LOAS frames and split subsequent LOAS headers stay frame-aligned
+/// across TS packet boundaries (R24-P2-05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LatmAdvance {
+    /// Unaligned scan: keep the standard bounded rolling overlap tail.
+    Unaligned,
+    /// Aligned LOAS boundary reached at `offset` inside `data` with fewer than 5 bytes left:
+    /// drain `..offset` so the partial next LOAS header begins at index 0 of the next packet.
+    TrimTo(usize),
+    /// Aligned `useSameStreamMux=1` LOAS frame extends `rem` bytes past the end of `data`:
+    /// clear the buffer and skip `rem` bytes on continuation TS packet(s).
+    SkipBytes(usize),
+}
+
 /// Parse AAC LATM (Low-overhead MPEG-4 Audio Transport Multiplex) header
-/// Used in stream_type 0x11 (LATM AAC)
+/// Used in stream_type 0x11 (LATM AAC, LOAS AudioSyncStream framing)
 pub fn parse_aac_latm(data: &[u8]) -> Option<AudioInfo> {
-    // LATM sync pattern: 0x2B7 (11 bits) followed by length and config
-    for i in 0..data.len().saturating_sub(3) {
-        // Check for LATM sync word: 0x2B7 (11 bits)
+    parse_aac_latm_with_skip(data).0
+}
+
+/// LOAS/LATM parser that also reports exact LOAS frame alignment across TS packets so
+/// multi-packet `useSameStreamMux=1` payloads are skipped without scanning embedded `0x2B7`
+/// bytes and subsequent split LOAS headers stay at index 0 (R24-P2-05).
+pub fn parse_aac_latm_with_skip(data: &[u8]) -> (Option<AudioInfo>, LatmAdvance) {
+    // LOAS AudioSyncStream (ISO/IEC 14496-3 §1.7.3):
+    //   11 bits: syncword (0x2B7)
+    //   13 bits: audioMuxLengthBytes
+    //   AudioMuxElement starts at bit 24 (byte i + 3) (R21-P2-16 + R22-P2-16)
+    if data.len() < 5 {
+        return (None, LatmAdvance::Unaligned);
+    }
+    let mut fallback: Option<AudioInfo> = None;
+    let mut i = 0usize;
+    let mut aligned_boundary = true;
+    while i + 5 <= data.len() {
+        // Check for LOAS/LATM sync word: 0x2B7 (11 bits)
         if ((data[i] as u16) << 3) | ((data[i + 1] as u16) >> 5) == 0x2B7 {
-            // Found LATM sync, now parse the AudioMuxElement
-            let mut bit_offset = 11; // Skip sync word
+            let mux_len = (((data[i + 1] & 0x1F) as usize) << 8) | (data[i + 2] as usize);
+            let frame_end = (i + 3 + mux_len).min(data.len());
+            // Skip 11-bit syncword + 13-bit audioMuxLengthBytes
+            let mut bit_offset = 24;
             let byte_offset = i;
 
-            // Parse useSameStreamMux flag
-            let use_same_mux = get_bit(data, byte_offset, bit_offset);
-            bit_offset += 1;
+            // Parse useSameStreamMux flag only when the LOAS frame carries >=1 payload byte
+            if mux_len > 0 && i + 3 < frame_end {
+                let use_same_mux = get_bit(&data[..frame_end], byte_offset, bit_offset);
+                bit_offset += 1;
 
-            if !use_same_mux {
-                // Parse StreamMuxConfig
-                if let Some((sample_rate, channels, profile)) = parse_stream_mux_config(data, byte_offset, &mut bit_offset) {
-                    return Some(AudioInfo {
-                        codec: "AAC".to_string(),
-                        profile: Some(profile),
-                        sample_rate: Some(sample_rate),
-                        channels: Some(channels),
-                    });
+                if !use_same_mux {
+                    // Parse StreamMuxConfig strictly bounded to this LOAS frame (`&data[..frame_end]`, R24-P2-05)
+                    if mux_len >= 4
+                        && let Some((sample_rate, channels, profile)) =
+                            parse_stream_mux_config(&data[..frame_end], byte_offset, &mut bit_offset)
+                    {
+                        return (
+                            Some(AudioInfo {
+                                codec: "AAC".to_string(),
+                                profile: Some(profile),
+                                sample_rate: Some(sample_rate),
+                                channels: Some(channels),
+                            }),
+                            LatmAdvance::Unaligned,
+                        );
+                    }
+                } else {
+                    if fallback.is_none() {
+                        // Record basic AAC info as fallback, but keep scanning in case a subsequent
+                        // LOAS frame carries an explicit StreamMuxConfig (R24-P2-05).
+                        fallback = Some(AudioInfo {
+                            codec: "AAC".to_string(),
+                            profile: Some("LC".to_string()),
+                            sample_rate: None,
+                            channels: None,
+                        });
+                    }
+                    // Advance directly to the next LOAS frame boundary so embedded 0x2B7 bytes
+                    // inside this AudioMuxElement payload are never mistaken for headers.
+                    let next_frame = i + 3 + mux_len;
+                    if next_frame + 1 < data.len()
+                        && (((data[next_frame] as u16) << 3) | ((data[next_frame + 1] as u16) >> 5))
+                            == 0x2B7
+                    {
+                        i = next_frame;
+                        aligned_boundary = true;
+                        continue;
+                    }
+                    if aligned_boundary {
+                        if next_frame >= data.len() {
+                            return (fallback, LatmAdvance::SkipBytes(next_frame - data.len()));
+                        }
+                        if next_frame + 1 == data.len() {
+                            // Exactly 1 byte of the next LOAS sync remains at end of packet.
+                            return (fallback, LatmAdvance::TrimTo(next_frame));
+                        }
+                    }
                 }
-            } else {
-                // Use previous config - return basic AAC info
-                return Some(AudioInfo {
-                    codec: "AAC".to_string(),
-                    profile: Some("LC".to_string()),
-                    sample_rate: None, // Would need to store previous config
-                    channels: None,
-                });
             }
         }
+        i += 1;
+        aligned_boundary = false;
     }
-    None
+    if aligned_boundary && i > 0 && i < data.len() {
+        // 2..=4 bytes of an aligned subsequent LOAS header straddle the TS packet boundary:
+        // drain prior completed frame bytes so the split header begins at index 0 on Packet 2.
+        return (fallback, LatmAdvance::TrimTo(i));
+    }
+    (fallback, LatmAdvance::Unaligned)
 }
 
 /// Parse StreamMuxConfig for LATM
 fn parse_stream_mux_config(data: &[u8], byte_offset: usize, bit_offset: &mut usize) -> Option<(u32, u8, String)> {
-    if byte_offset + 4 >= data.len() {
+    if byte_offset + (*bit_offset / 8) + 2 >= data.len() {
         return None;
     }
 
@@ -255,7 +355,8 @@ fn parse_stream_mux_config(data: &[u8], byte_offset: usize, bit_offset: &mut usi
 
 /// Parse AudioSpecificConfig for LATM (simplified version)
 fn parse_audio_specific_config_latm(data: &[u8], byte_offset: usize, bit_offset: &mut usize) -> Option<(u32, u8, String)> {
-    if byte_offset + 2 >= data.len() {
+    // 13 bits read from bit_offset (40..53 -> last byte is byte_offset + 6)
+    if byte_offset + (*bit_offset + 12) / 8 >= data.len() {
         return None;
     }
 
@@ -280,6 +381,7 @@ fn parse_audio_specific_config_latm(data: &[u8], byte_offset: usize, bit_offset:
         9 => 12000,
         10 => 11025,
         11 => 8000,
+        12 => 7350,
         15 => {
             // Explicit frequency (24 bits) - skip for simplicity
             *bit_offset += 24;

@@ -11,6 +11,16 @@ pub struct SiTableContext {
     pub sdt_crc_ok: Option<bool>,
     pub eit_crc_ok: Option<bool>,
     pub tdt_crc_ok: Option<bool>,
+    /// True iff a current (`current_next_indicator == 1`), CRC-valid PAT was received (R14-P2-03)
+    pub pat_current_seen: bool,
+    /// Program numbers for current, CRC-valid PMTs received on this PID (supports shared PMT PIDs, R15-P2-08)
+    pub pmt_current_programs: Vec<u16>,
+    /// True iff the specific current/applicable SI table (not future or unrelated table on a shared PID) was received (R14-P2-10 + R17-P2-09)
+    pub cat_seen: bool,
+    pub nit_seen: bool,
+    pub sdt_seen: bool,
+    pub eit_seen: bool,
+    pub tdt_seen: bool,
     pub table_id: u8,
 }
 
@@ -26,7 +36,7 @@ pub struct PacketContext<'a> {
     pub total_bytes_processed: u64,  // Total bytes processed since start
 }
 
-/// CRC validation results for all table types
+/// CRC validation and current/applicable-table reception results for all table types
 #[derive(Default)]
 pub struct CrcValidation {
     pub pat_crc_ok: Option<bool>,
@@ -35,6 +45,13 @@ pub struct CrcValidation {
     pub nit_crc_ok: Option<bool>,
     pub sdt_crc_ok: Option<bool>,
     pub eit_crc_ok: Option<bool>,
+    pub pat_current_seen: bool,
+    pub pmt_current_programs: Vec<u16>,
+    pub cat_seen: bool,
+    pub nit_seen: bool,
+    pub sdt_seen: bool,
+    pub eit_seen: bool,
+    pub tdt_seen: bool,
 }
 
 /// Video codec information
@@ -101,6 +118,17 @@ pub struct InspectorReport {
     pub timestamp: String,
     pub programs: Vec<ProgramInfo>,
     pub tr101_metrics: crate::tr101::Tr101Metrics,
+    /// Number of structurally valid 188-byte MPEG-TS packets processed
+    pub packets_analyzed: u64,
+    /// Number of invalid packets/chunks (bad sync byte, trailing non-188B remainder,
+    /// reserved AFC=0, or out-of-bounds adaptation_field_length)
+    pub invalid_packets: u64,
+    /// RFC 3339 UTC timestamp of the most recent structurally valid TS packet
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_valid_ts_timestamp: Option<String>,
+    /// True iff all current PAT sections (0..=last_section) and every PAT-advertised
+    /// program's matching PMT (with non-empty elementary streams) are freshly observed
+    pub psi_complete: bool,
 }
 
 /// Internal elementary stream statistics
@@ -109,8 +137,26 @@ pub struct EsStats {
     pub codec: Option<CodecInfo>,
     pub bytes: usize,
     pub start: Instant,
+    pub last_seen: Instant,
     pub last_pts: Option<u64>,
     pub pts_samples: Vec<u64>,  // Store recent PTS values for better FPS calculation
+    /// Bounded ES prefix/window buffer for split video SPS and audio headers (R19-P2-11 + R22-P2-16).
+    pub video_es_buf: Vec<u8>,
+    pub video_pes_sps_parsed: bool,
+    /// Bounded PES header assembly buffer (<=264 bytes) so PES headers split across TS packet
+    /// boundaries still parse PTS/DTS and locate exact post-header ES bytes (R22-P2-12).
+    pub pes_hdr_buf: Vec<u8>,
+    pub pes_hdr_complete: bool,
+    /// Last payload-bearing continuity counter & duplicate-detection state observed on this PID
+    /// so split PES/ES assembly invalidates on packet loss while skipping legal single duplicates
+    /// in both MUX and TR-101 modes (R23-P2-03 + R24-P2-02).
+    pub last_payload_cc: Option<u8>,
+    pub last_payload_hash: Option<u64>,
+    pub dup_used: bool,
+    /// Remaining opaque payload bytes of an active aligned `useSameStreamMux=1` LOAS/LATM frame
+    /// spanning into continuation TS packets (prevents embedded 0x2B7 bytes from masquerading
+    /// as StreamMuxConfig headers across packet boundaries, R24-P2-05).
+    pub latm_skip_bytes: usize,
 }
 
 /// Analysis modes for different levels of processing

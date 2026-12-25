@@ -8,6 +8,7 @@ const MAX_SECTION_SIZE: usize = 4096;
 
 pub struct SectionAssembler {
     buf: Vec<u8>,
+    assembling: bool,
     expected: Option<usize>, // 3 + section_length
 }
 
@@ -15,6 +16,7 @@ impl SectionAssembler {
     pub fn new() -> Self {
         Self {
             buf: Vec::with_capacity(256),
+            assembling: false,
             expected: None,
         }
     }
@@ -35,10 +37,14 @@ impl SectionAssembler {
             }
             let pointer = payload[0] as usize;
             let after_pointer = 1 + pointer;
+            if after_pointer > payload.len() {
+                self.reset();
+                return complete;
+            }
 
-            // If there's a pointer > 0, the bytes between [1..after_pointer]
-            // are the tail of the previous section
-            if pointer > 0 && after_pointer <= payload.len() {
+            // If we were actively assembling a prior section and pointer > 0,
+            // bytes [1..after_pointer] carry its tail. Ignore orphan tails on mid-stream join.
+            if self.assembling && pointer > 0 {
                 self.buf.extend_from_slice(&payload[1..after_pointer]);
                 if let Some(section) = self.try_complete() {
                     complete.push(section);
@@ -50,24 +56,21 @@ impl SectionAssembler {
 
             let mut pos = after_pointer;
             while pos < payload.len() {
-                // Skip 0xFF stuffing bytes
+                // Skip 0xFF stuffing bytes (ISO 13818-1 §2.4.4.1)
                 if payload[pos] == 0xFF {
                     break;
                 }
 
                 // Start a new section accumulation
-                let remaining = &payload[pos..];
-                self.buf.extend_from_slice(remaining);
+                self.assembling = true;
+                self.buf.extend_from_slice(&payload[pos..]);
 
                 if let Some(section) = self.try_complete() {
-                    // Section completed within this packet; there might be
-                    // another section following it (though rare for PSI).
                     let consumed = section.len() - 1; // minus the prepended pointer byte
                     complete.push(section);
                     self.reset();
                     pos += consumed;
                 } else {
-                    // Section spans more packets; compute expected length
                     if self.buf.len() >= 3 {
                         let sec_len = (((self.buf[1] & 0x0F) as usize) << 8)
                             | (self.buf[2] as usize);
@@ -78,21 +81,27 @@ impl SectionAssembler {
                             self.expected = Some(total);
                         }
                     }
+                    // When buf.len() is 1..=2, `self.assembling` stays true so the next
+                    // continuation packet finishes the header instead of being dropped.
                     break;
                 }
             }
-        } else {
+        } else if self.assembling {
             // Continuation packet — append to current buffer
-            if self.expected.is_some() {
-                self.buf.extend_from_slice(payload);
-                if let Some(section) = self.try_complete() {
-                    complete.push(section);
+            self.buf.extend_from_slice(payload);
+            if self.buf.len() >= 3 {
+                let sec_len = (((self.buf[1] & 0x0F) as usize) << 8) | (self.buf[2] as usize);
+                if 3 + sec_len > MAX_SECTION_SIZE {
                     self.reset();
-                } else if self.buf.len() > MAX_SECTION_SIZE {
-                    self.reset(); // safety limit
+                    return complete;
                 }
             }
-            // If no section in progress, drop the payload (orphan continuation)
+            if let Some(section) = self.try_complete() {
+                complete.push(section);
+                self.reset();
+            } else if self.buf.len() > MAX_SECTION_SIZE {
+                self.reset(); // safety limit
+            }
         }
 
         complete
@@ -116,8 +125,6 @@ impl SectionAssembler {
             let mut out = Vec::with_capacity(1 + total);
             out.push(0x00);
             out.extend_from_slice(&self.buf[..total]);
-            // Keep any leftover bytes (for back-to-back sections in same payload)
-            // Actually, we handle that in push(), so just note the total consumed.
             self.buf.drain(..total);
             Some(out)
         } else {
@@ -126,8 +133,13 @@ impl SectionAssembler {
         }
     }
 
-    fn reset(&mut self) {
+    pub fn is_assembling(&self) -> bool {
+        self.assembling
+    }
+
+    pub fn reset(&mut self) {
         self.buf.clear();
+        self.assembling = false;
         self.expected = None;
     }
 }

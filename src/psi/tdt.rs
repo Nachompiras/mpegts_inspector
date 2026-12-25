@@ -22,6 +22,9 @@ pub fn parse_tdt_tot(payload: &[u8]) -> anyhow::Result<(u8, TdtTot)> {
     match tid {
         0x70 => Ok((tid, TdtTot::Tdt(&payload[start+3 .. end]))),      // no CRC
         0x73 => {
+            if sec_len < 4 {
+                bail!("invalid TOT section_length");
+            }
             // TOT has CRC-32 at end
             use crc::{Crc, CRC_32_MPEG_2};
             let crc_calc = Crc::<u32>::new(&CRC_32_MPEG_2)

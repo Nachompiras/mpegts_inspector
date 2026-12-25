@@ -6,6 +6,7 @@ use crc::{Crc, CRC_32_MPEG_2};
 /// Returned by [`SectionReader::new`].
 pub struct SectionReader<'a> {
     pub table_id:      u8,
+    pub section_length:usize,
     pub version:       u8,
     pub current_next:  bool,
     pub section_number:u8,
@@ -17,16 +18,21 @@ pub struct SectionReader<'a> {
 const CRC_MPEG: Crc<u32> = Crc::<u32>::new(&CRC_32_MPEG_2);
 
 impl<'a> SectionReader<'a> {
-    /// Validates pointer, length and (if present) CRC-32.
+    /// Validates pointer, section_syntax_indicator, length and CRC-32.
     pub fn new(payload: &'a [u8]) -> anyhow::Result<Self> {
         if payload.is_empty() { anyhow::bail!("payload empty") }
         let pointer = payload[0] as usize;
         let start   = 1 + pointer;
-        if payload.len() < start + 8 { anyhow::bail!("short section") }
+        // Minimum extended PSI/SI section: 3-byte header + 5-byte extended header + 4-byte CRC = 12 bytes
+        if payload.len() < start + 12 { anyhow::bail!("short section") }
 
         let table_id = payload[start];
+        if payload[start + 1] & 0x80 == 0 {
+            anyhow::bail!("section_syntax_indicator is 0");
+        }
         let sec_len  = (((payload[start+1] & 0x0F) as usize) << 8) | (payload[start+2] as usize);
-        if sec_len < 5 { anyhow::bail!("invalid section_length") }
+        // Extended header (5 bytes) + CRC-32 (4 bytes) = 9 bytes minimum
+        if sec_len < 9 { anyhow::bail!("invalid section_length") }
         let end      = start + 3 + sec_len;
         if end > payload.len() { anyhow::bail!("truncated section") }
 
@@ -39,6 +45,7 @@ impl<'a> SectionReader<'a> {
 
         Ok(Self {
             table_id,
+            section_length: sec_len,
             version:       (payload[start+5] & 0x3E) >> 1,
             current_next:  payload[start+5] & 0x01 != 0,
             section_number:payload[start+6],
